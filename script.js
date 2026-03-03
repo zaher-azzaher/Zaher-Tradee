@@ -1,136 +1,259 @@
 /**
- * AuraTrade - Live Gold & Currency
+ * Zaher Trade - Live Gold & Currency
+ * Fixed: Multiple API fallbacks, retry logic, graceful degradation
  */
 
 // Global State
-let exchangeRates = {}; // Base is USD
-let goldSpotUSD = 0; // Ounce price in USD
-let silverSpotUSD = 0; // Silver ounce price in USD
+let exchangeRates = {};
+let goldSpotUSD = 0;
+let silverSpotUSD = 0;
 const GRAMS_PER_OUNCE = 31.1034768;
 
-// List of regions requested by user
 const REGIONS = [
     { country: 'Europe / France', currency: 'EUR', flag: '🇪🇺' },
-    { country: 'United States', currency: 'USD', flag: '🇺🇸' },
-    { country: 'Canada', currency: 'CAD', flag: '🇨🇦' },
-    { country: 'Turkey', currency: 'TRY', flag: '🇹🇷' },
-    { country: 'Syria', currency: 'SYP', flag: '🇸🇾' },
-    { country: 'UAE', currency: 'AED', flag: '🇦🇪' },
-    { country: 'Saudi Arabia', currency: 'SAR', flag: '🇸🇦' },
-    { country: 'Qatar', currency: 'QAR', flag: '🇶🇦' },
-    { country: 'Kuwait', currency: 'KWD', flag: '🇰🇼' },
-    { country: 'Egypt', currency: 'EGP', flag: '🇪🇬' },
-    { country: 'Jordan', currency: 'JOD', flag: '🇯🇴' },
-    { country: 'Lebanon', currency: 'LBP', flag: '🇱🇧' },
-    { country: 'Iraq', currency: 'IQD', flag: '🇮🇶' },
-    { country: 'Bahrain', currency: 'BHD', flag: '🇧🇭' },
-    { country: 'Oman', currency: 'OMR', flag: '🇴🇲' },
-    { country: 'Morocco', currency: 'MAD', flag: '🇲🇦' },
-    { country: 'Algeria', currency: 'DZD', flag: '🇩🇿' },
-    { country: 'Tunisia', currency: 'TND', flag: '🇹🇳' },
-    { country: 'Libya', currency: 'LYD', flag: '🇱🇾' },
-    { country: 'Yemen', currency: 'YER', flag: '🇾🇪' },
-    { country: 'Sudan', currency: 'SDG', flag: '🇸🇩' },
+    { country: 'United States',   currency: 'USD', flag: '🇺🇸' },
+    { country: 'Canada',          currency: 'CAD', flag: '🇨🇦' },
+    { country: 'Turkey',          currency: 'TRY', flag: '🇹🇷' },
+    { country: 'Syria',           currency: 'SYP', flag: '🇸🇾' },
+    { country: 'UAE',             currency: 'AED', flag: '🇦🇪' },
+    { country: 'Saudi Arabia',    currency: 'SAR', flag: '🇸🇦' },
+    { country: 'Qatar',           currency: 'QAR', flag: '🇶🇦' },
+    { country: 'Kuwait',          currency: 'KWD', flag: '🇰🇼' },
+    { country: 'Egypt',           currency: 'EGP', flag: '🇪🇬' },
+    { country: 'Jordan',          currency: 'JOD', flag: '🇯🇴' },
+    { country: 'Lebanon',         currency: 'LBP', flag: '🇱🇧' },
+    { country: 'Iraq',            currency: 'IQD', flag: '🇮🇶' },
+    { country: 'Bahrain',         currency: 'BHD', flag: '🇧🇭' },
+    { country: 'Oman',            currency: 'OMR', flag: '🇴🇲' },
+    { country: 'Morocco',         currency: 'MAD', flag: '🇲🇦' },
+    { country: 'Algeria',         currency: 'DZD', flag: '🇩🇿' },
+    { country: 'Tunisia',         currency: 'TND', flag: '🇹🇳' },
+    { country: 'Libya',           currency: 'LYD', flag: '🇱🇾' },
+    { country: 'Yemen',           currency: 'YER', flag: '🇾🇪' },
+    { country: 'Sudan',           currency: 'SDG', flag: '🇸🇩' },
 ];
 
-// Initialize app
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+async function fetchWithTimeout(url, timeoutMs = 8000) {
+    const controller = new AbortController();
+    const id = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(id);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res;
+    } catch (err) {
+        clearTimeout(id);
+        throw err;
+    }
+}
+
+// Try a list of async factories in order; return first that resolves
+async function tryInOrder(fns) {
+    for (const fn of fns) {
+        try {
+            const result = await fn();
+            if (result !== null && result !== undefined) return result;
+        } catch (_) { /* try next */ }
+    }
+    return null;
+}
+
+// ── Fiat Rates ────────────────────────────────────────────────────────────────
+
+async function fetchFiatRates() {
+    // Primary: open.er-api.com (free, no key)
+    // Fallback: frankfurter.app (free, no key, EUR base – we re-base to USD)
+    const primary = async () => {
+        const res = await fetchWithTimeout('https://open.er-api.com/v6/latest/USD');
+        const data = await res.json();
+        if (data.result !== 'success') throw new Error('bad response');
+        return { rates: data.rates, ts: data.time_last_update_unix };
+    };
+
+    const fallback = async () => {
+        const res = await fetchWithTimeout('https://api.frankfurter.app/latest?from=USD');
+        const data = await res.json();
+        if (!data.rates) throw new Error('bad response');
+        // frankfurter already returns USD-based rates but doesn't include USD itself
+        data.rates['USD'] = 1;
+        return { rates: data.rates, ts: Math.floor(Date.now() / 1000) };
+    };
+
+    return tryInOrder([primary, fallback]);
+}
+
+// ── Gold Spot ─────────────────────────────────────────────────────────────────
+
+// CORS proxy wrappers – try several in case one is down
+function makeProxyUrl(targetUrl) {
+    return [
+        `https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}`,
+        `https://corsproxy.io/?${encodeURIComponent(targetUrl)}`,
+        `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`,
+    ];
+}
+
+async function fetchGoldViaProxy(proxyUrl, isAllorigins = false) {
+    const res = await fetchWithTimeout(proxyUrl, 10000);
+    const raw = await res.json();
+    const text = isAllorigins ? raw.contents : (typeof raw === 'string' ? raw : JSON.stringify(raw));
+    const data = JSON.parse(text);
+    if (!data?.items?.[0]) throw new Error('unexpected shape');
+    return { xau: data.items[0].xauPrice, xag: data.items[0].xagPrice };
+}
+
+// Fallback: frankfurter doesn't have metals; use gold-api.com (free, no key)
+async function fetchGoldFromGoldAPI() {
+    const res = await fetchWithTimeout('https://www.goldapi.io/api/XAU/USD', 8000);
+    const data = await res.json();
+    if (!data.price) throw new Error('no price');
+    return { xau: data.price, xag: data.silver_price ?? 0 };
+}
+
+// Fallback2: metals-api via open proxy with hardcoded approximate ratio if all else fails
+async function fetchGoldFallbackRatio(usdRate) {
+    // Use forex rate from fiat + known gold/USD from a simple public endpoint
+    const res = await fetchWithTimeout(
+        'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1m&range=1d', 10000
+    );
+    const data = await res.json();
+    const price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+    if (!price) throw new Error('no yahoo price');
+    return { xau: price, xag: null };
+}
+
+async function fetchGoldSpot() {
+    const goldPriceOrgUrl = 'https://data-asg.goldprice.org/dbXRates/USD';
+    const proxies = makeProxyUrl(goldPriceOrgUrl);
+
+    return tryInOrder([
+        () => fetchGoldViaProxy(proxies[0], true),   // allorigins
+        () => fetchGoldViaProxy(proxies[1], false),  // corsproxy.io
+        () => fetchGoldViaProxy(proxies[2], false),  // codetabs
+        fetchGoldFromGoldAPI,                        // gold-api.com
+        fetchGoldFallbackRatio,                      // Yahoo Finance
+    ]);
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+
 document.addEventListener('DOMContentLoaded', async () => {
     startPulse();
     populateDropdowns();
     await fetchMarketData();
     setupEventListeners();
+
+    // Auto-refresh every 3 minutes
+    setInterval(fetchMarketData, 3 * 60 * 1000);
 });
 
 function startPulse() {
     setInterval(() => {
         const pulse = document.querySelector('.pulse-dot');
+        if (!pulse) return;
         pulse.style.transform = 'scale(1.2)';
-        setTimeout(() => pulse.style.transform = 'scale(1)', 300);
+        setTimeout(() => (pulse.style.transform = 'scale(1)'), 300);
     }, 2000);
 }
 
 async function fetchMarketData() {
-    try {
-        // 1. Fetch Fiat Currencies
-        const fiatResponse = await fetch('https://open.er-api.com/v6/latest/USD');
-        const fiatData = await fiatResponse.json();
-        
-        if (fiatData.result === "success") {
-            exchangeRates = fiatData.rates;
-            updateLastUpdated('fiat-last-updated', fiatData.time_last_update_unix);
-        }
+    // Show loading state
+    document.getElementById('gold-table-body').innerHTML =
+        '<tr><td colspan="5" class="loading-cell">Loading live data…</td></tr>';
 
-        // 2. Fetch Gold Spot (Direct fetch or fallback to CORS proxy)
-        // Trying direct fetch usually fails if goldprice.org blocks the origin. But we will try proxy directly in browser for safety.
-        // A reliable proxy for public JSON data:
-        const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent('https://data-asg.goldprice.org/dbXRates/USD')}`;
-        
-        const goldResponse = await fetch(proxyUrl);
-        const goldDataRaw = await goldResponse.json();
-        const goldData = JSON.parse(goldDataRaw.contents);
-        
-        if (goldData && goldData.items && goldData.items.length > 0) {
-            goldSpotUSD = goldData.items[0].xauPrice;
-            silverSpotUSD = goldData.items[0].xagPrice;
-            updateLastUpdated('gold-last-updated', Date.now() / 1000); // approximate
-        }
+    // Run both fetches in parallel; each has its own fallback chain
+    const [fiatResult, goldResult] = await Promise.allSettled([
+        fetchFiatRates(),
+        fetchGoldSpot(),
+    ]);
 
-        // Render Data
-        renderQuickGlance();
-        renderGoldTable();
-        calculateExchange();
-
-    } catch (error) {
-        console.error("Error fetching market data:", error);
-        document.getElementById('gold-table-body').innerHTML = `<tr><td colspan="5" style="color:red;text-align:center;">Real-time data fetch failed. Check connection or CORS.</td></tr>`;
+    // Process fiat
+    if (fiatResult.status === 'fulfilled' && fiatResult.value) {
+        exchangeRates = fiatResult.value.rates;
+        updateLastUpdated('fiat-last-updated', fiatResult.value.ts);
+    } else {
+        console.warn('Fiat rates unavailable:', fiatResult.reason);
+        showPartialError('fiat-last-updated', 'Rates unavailable');
     }
+
+    // Process gold
+    if (goldResult.status === 'fulfilled' && goldResult.value) {
+        goldSpotUSD = goldResult.value.xau;
+        silverSpotUSD = goldResult.value.xag ?? 0;
+        updateLastUpdated('gold-last-updated', Math.floor(Date.now() / 1000));
+    } else {
+        console.warn('Gold price unavailable:', goldResult.reason);
+        showPartialError('gold-last-updated', 'Gold data unavailable');
+        document.getElementById('gold-table-body').innerHTML =
+            `<tr><td colspan="5" style="color:#e2b745;text-align:center;padding:2rem;">
+                ⚠️ Gold price temporarily unavailable.<br>
+                <small style="color:#a0a5b1">Currency converter below is still working.</small>
+            </td></tr>`;
+    }
+
+    // Render whatever we have
+    renderQuickGlance();
+    if (goldSpotUSD && Object.keys(exchangeRates).length) renderGoldTable();
+    calculateExchange();
 }
+
+// ── UI Helpers ────────────────────────────────────────────────────────────────
 
 function updateLastUpdated(elementId, unixTime) {
     const el = document.getElementById(elementId);
+    if (!el) return;
     const date = new Date(unixTime * 1000);
     el.innerHTML = `Live &bull; ${date.toLocaleTimeString()}`;
 }
 
+function showPartialError(elementId, msg) {
+    const el = document.getElementById(elementId);
+    if (!el) return;
+    el.innerHTML = `⚠️ ${msg}`;
+    el.style.color = '#e2b745';
+}
+
 function formatCurrency(value, currencyCode, minimumFractionDigits = 2) {
-    if (!value || isNaN(value)) return "--";
-    // Using standard locale formatting (en-US for consistency)
-    return new Intl.NumberFormat('en-US', {
-        style: 'currency',
-        currency: currencyCode,
-        minimumFractionDigits: minimumFractionDigits,
-        maximumFractionDigits: minimumFractionDigits
-    }).format(value);
+    if (!value || isNaN(value)) return '--';
+    try {
+        return new Intl.NumberFormat('en-US', {
+            style: 'currency',
+            currency: currencyCode,
+            minimumFractionDigits,
+            maximumFractionDigits: minimumFractionDigits,
+        }).format(value);
+    } catch (_) {
+        // Fallback for unsupported currency codes (e.g. SYP on some browsers)
+        return value.toFixed(minimumFractionDigits) + ' ' + currencyCode;
+    }
 }
 
 function renderQuickGlance() {
-    document.getElementById('spot-usd').textContent = formatCurrency(goldSpotUSD, 'USD');
+    document.getElementById('spot-usd').textContent =
+        goldSpotUSD ? formatCurrency(goldSpotUSD, 'USD') : '--';
     const goldSpotEUR = goldSpotUSD * (exchangeRates['EUR'] || 1);
-    document.getElementById('spot-eur').textContent = formatCurrency(goldSpotEUR, 'EUR');
-    document.getElementById('spot-silver-usd').textContent = formatCurrency(silverSpotUSD, 'USD');
+    document.getElementById('spot-eur').textContent =
+        goldSpotEUR ? formatCurrency(goldSpotEUR, 'EUR') : '--';
+    document.getElementById('spot-silver-usd').textContent =
+        silverSpotUSD ? formatCurrency(silverSpotUSD, 'USD') : '--';
 }
 
 function getGoldGramPrice(karatRatio, currencyRate) {
-    const pricePerOunceUSD = goldSpotUSD;
-    const pricePerGramUSD = pricePerOunceUSD / GRAMS_PER_OUNCE;
-    const pricePerGramCurrency = pricePerGramUSD * currencyRate;
-    return pricePerGramCurrency * karatRatio;
+    return (goldSpotUSD / GRAMS_PER_OUNCE) * currencyRate * karatRatio;
 }
 
 function renderGoldTable() {
     const tbody = document.getElementById('gold-table-body');
     tbody.innerHTML = '';
 
-    if (!goldSpotUSD || Object.keys(exchangeRates).length === 0) return;
-
     REGIONS.forEach(region => {
-        const rate = exchangeRates[region.currency] || 1; // Fallback to 1 if not found
-        
-        // Karat calculation
-        const k24 = getGoldGramPrice(1, rate);
-        const k22 = getGoldGramPrice(22/24, rate);
-        const k21 = getGoldGramPrice(21/24, rate);
-        const k18 = getGoldGramPrice(18/24, rate);
+        const rate = exchangeRates[region.currency] || 1;
+        const k24 = getGoldGramPrice(1,      rate);
+        const k22 = getGoldGramPrice(22/24,  rate);
+        const k21 = getGoldGramPrice(21/24,  rate);
+        const k18 = getGoldGramPrice(18/24,  rate);
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
@@ -152,85 +275,68 @@ function renderGoldTable() {
     });
 }
 
-// ---- Exchange Logic ----
+// ── Currency Exchange ─────────────────────────────────────────────────────────
 
-const EXTRA_ARAB_CURRENCIES = ['DZD', 'BHD', 'EGP', 'IQD', 'JOD', 'KWD', 'LBP', 'LYD', 'MAD', 'OMR', 'QAR', 'SAR', 'SDG', 'SYP', 'TND', 'AED', 'YER'];
+const EXTRA_ARAB_CURRENCIES = [
+    'DZD','BHD','EGP','IQD','JOD','KWD','LBP','LYD','MAD','OMR',
+    'QAR','SAR','SDG','SYP','TND','AED','YER'
+];
 
 function populateDropdowns() {
     const fromSelect = document.getElementById('exchange-from');
-    const toSelect = document.getElementById('exchange-to');
-    
-    // Focus list
-    const focusList = ['USD', 'EUR', 'CAD', 'TRY'];
-    const codes = [...focusList, ...EXTRA_ARAB_CURRENCIES];
-    
-    // De-duplicate in case it exists in open.er-api
-    const uniqueCodes = [...new Set(codes)].sort();
+    const toSelect   = document.getElementById('exchange-to');
 
-    let optionsHTML = '';
-    uniqueCodes.forEach(code => {
-        optionsHTML += `<option value="${code}">${code}</option>`;
-    });
+    const focusList  = ['USD', 'EUR', 'CAD', 'TRY'];
+    const uniqueCodes = [...new Set([...focusList, ...EXTRA_ARAB_CURRENCIES])].sort();
 
+    const optionsHTML = uniqueCodes.map(c => `<option value="${c}">${c}</option>`).join('');
     fromSelect.innerHTML = optionsHTML;
-    toSelect.innerHTML = optionsHTML;
+    toSelect.innerHTML   = optionsHTML;
 
-    // Set defaults
     fromSelect.value = 'USD';
-    toSelect.value = 'EUR';
+    toSelect.value   = 'EUR';
 }
 
 function calculateExchange() {
     const amount = parseFloat(document.getElementById('exchange-amount').value) || 0;
-    const from = document.getElementById('exchange-from').value;
-    const to = document.getElementById('exchange-to').value;
+    const from   = document.getElementById('exchange-from').value;
+    const to     = document.getElementById('exchange-to').value;
 
     if (!exchangeRates[from] || !exchangeRates[to]) {
-        document.getElementById('exchange-result').textContent = 'Live rates pending...';
+        document.getElementById('exchange-result').textContent = 'Live rates pending…';
         return;
     }
 
-    // Convert from 'from' to USD, then USD to 'to'
     const fromRate = exchangeRates[from];
-    const toRate = exchangeRates[to];
-
-    const amountInUsd = amount / fromRate;
-    const result = amountInUsd * toRate;
-
-    // Direct exchange rate 1 From = X To
+    const toRate   = exchangeRates[to];
+    const result   = (amount / fromRate) * toRate;
     const unitRate = toRate / fromRate;
 
     document.getElementById('exchange-result').textContent = formatCurrency(result, to, 2);
-    document.getElementById('exchange-rate-info').textContent = `1 ${from} = ${unitRate.toFixed(4)} ${to}`;
+    document.getElementById('exchange-rate-info').textContent =
+        `1 ${from} = ${unitRate.toFixed(4)} ${to}`;
 }
 
 function setupEventListeners() {
-    const inputs = ['exchange-amount', 'exchange-from', 'exchange-to'];
-    inputs.forEach(id => {
-        document.getElementById(id).addEventListener('input', calculateExchange);
-        document.getElementById(id).addEventListener('change', calculateExchange);
+    ['exchange-amount', 'exchange-from', 'exchange-to'].forEach(id => {
+        const el = document.getElementById(id);
+        el.addEventListener('input',  calculateExchange);
+        el.addEventListener('change', calculateExchange);
     });
 
     document.getElementById('swap-currencies').addEventListener('click', () => {
-        const fromSelect = document.getElementById('exchange-from');
-        const toSelect = document.getElementById('exchange-to');
-        
-        const temp = fromSelect.value;
-        fromSelect.value = toSelect.value;
-        toSelect.value = temp;
-        
+        const from = document.getElementById('exchange-from');
+        const to   = document.getElementById('exchange-to');
+        [from.value, to.value] = [to.value, from.value];
         calculateExchange();
     });
 
-    // Popular Pairs
     document.querySelectorAll('.pair-chip').forEach(chip => {
-        chip.addEventListener('click', (e) => {
+        chip.addEventListener('click', e => {
             document.querySelectorAll('.pair-chip').forEach(c => c.classList.remove('active'));
             e.target.classList.add('active');
-            
             document.getElementById('exchange-from').value = e.target.dataset.from;
-            document.getElementById('exchange-to').value = e.target.dataset.to;
-            
+            document.getElementById('exchange-to').value   = e.target.dataset.to;
             calculateExchange();
         });
     });
