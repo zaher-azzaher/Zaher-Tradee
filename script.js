@@ -1,6 +1,5 @@
 /**
  * Zaher Trade - Live Gold & Currency
- * Fixed: Multiple API fallbacks, retry logic, graceful degradation
  */
 
 // Global State
@@ -14,7 +13,7 @@ const REGIONS = [
     { country: 'United States',   currency: 'USD', flag: '🇺🇸' },
     { country: 'Canada',          currency: 'CAD', flag: '🇨🇦' },
     { country: 'Turkey',          currency: 'TRY', flag: '🇹🇷' },
-    { country: 'Syria',           currency: 'SYP', flag: '🇸🇾' },
+    { country: 'Syria',           currency: 'SYP', flag: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 20" width="24" height="16" style="vertical-align:middle;border-radius:2px;"><rect width="30" height="6.66" y="0" fill="#239e46"/><rect width="30" height="6.66" y="6.67" fill="#ffffff"/><rect width="30" height="6.66" y="13.34" fill="#000000"/><g fill="#cc0000" transform="translate(15,10)"><polygon points="0,-3 0.7,-1 2.8,-1 1.2,0.4 1.8,2.4 0,1.2 -1.8,2.4 -1.2,0.4 -2.8,-1 -0.7,-1" transform="translate(-6,0) scale(0.7)"/><polygon points="0,-3 0.7,-1 2.8,-1 1.2,0.4 1.8,2.4 0,1.2 -1.8,2.4 -1.2,0.4 -2.8,-1 -0.7,-1" transform="translate(0,0) scale(0.7)"/><polygon points="0,-3 0.7,-1 2.8,-1 1.2,0.4 1.8,2.4 0,1.2 -1.8,2.4 -1.2,0.4 -2.8,-1 -0.7,-1" transform="translate(6,0) scale(0.7)"/></g></svg>', isSVG: true },
     { country: 'UAE',             currency: 'AED', flag: '🇦🇪' },
     { country: 'Saudi Arabia',    currency: 'SAR', flag: '🇸🇦' },
     { country: 'Qatar',           currency: 'QAR', flag: '🇶🇦' },
@@ -259,7 +258,7 @@ function renderGoldTable() {
         tr.innerHTML = `
             <td>
                 <div class="region-cell">
-                    <span class="region-icon">${region.flag}</span>
+                    <span class="region-icon" style="display:inline-flex;align-items:center;">${region.flag}</span>
                     <div>
                         <strong>${region.country}</strong>
                         <span class="region-badge">${region.currency}</span>
